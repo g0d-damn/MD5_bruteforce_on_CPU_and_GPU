@@ -153,7 +153,7 @@ int main() {
     cudaDeviceSynchronize();            // важная строка, говорит процессору дождаться выполнения кода на видеокарте, а не сразу закончить с found = 0
 
     double time = (double)(clock() - start) / CLOCKS_PER_SEC;
-    printf("Found: %s, Time: %.4f sec, Speed: %.2f Million Hashes/s\n", *found ? res : "no", time, time > 0 ? (total / time / 1e6) : 0.0);
+    printf("Found: %s, Time: %.4f sec, Speed: %.2f Million Hashes/s\n", *found ? res : "none", time, time > 0 ? (total / time / 1e6) : 0.0);
     
     cudaFree(found);        // освобождаем выделенную память
     cudaFree(res);
