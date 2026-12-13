@@ -5,9 +5,12 @@
 #include <cuda_runtime.h>
 
 #define LEFTROTATE(x, c) (((x) << (c)) | ((x) >> (32 - (c))))       // сдвигает биты x влево, отбрасывая c старших бит и перенося их в конец
+#define MAX_PASS_LEN    31
+#define BASE_LEN    62
+#define THREADS_PER_BLOCK   256
 
-__constant__ char charset[] = "abcdefghijklmnopqrstuvwxyz";     // размещаем charset и len в спец конст памяти GPU, доступна только для чтения
-__constant__ int charset_len = 26;                              // и позволяет читать 32 потокам сразу за один такт
+__constant__ char charset[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";     // размещаем charset и len в спец конст памяти GPU, доступна только для чтения
+__constant__ int charset_len = 62;                              // и позволяет читать 32 потокам сразу за один такт
 
 __constant__ uint32_t md5_s[64] = {                                  // сдвиги для каждого раунда (число с, жестко вшиты в алгоритм)
     7, 12, 17, 22,  7, 12, 17, 22,  7, 12, 17, 22,  7, 12, 17, 22,
@@ -26,6 +29,13 @@ __constant__ uint32_t md5_k[64] = {                                             
     0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039, 0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
     0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391
 };
+
+__device__ __forceinline__ char digits_to_char(int d) {
+    if (d < 26) return (char)('a' + d);
+    d -= 26;
+    if (d < 26) return (char)('A' + d);
+    return (char)('0' + (d - 26));
+}
 
 __device__ void md5(const uint8_t *msg, int len, uint32_t out[4]) {     // функция вычисления хэша, может вызываться ТОЛЬКО из кода, выполняющегося на GPU
     uint32_t M[16] = {0};       // 16 32-битных слов (512 бит нулей)
@@ -72,30 +82,88 @@ __device__ void md5(const uint8_t *msg, int len, uint32_t out[4]) {     // фу�
     out[3] = 0x10325476 + d;
 }
 
-__global__ void brute(int pass_len, uint64_t total, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3, int *found, char *res) {    // функцию запускает CPU
-                                                                                                                                    // но выполняет GPU
-    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;     // вычисляем tid потока через номер и размер блока и номер потока
-
-    if (tid >= total || *found) {       // если номер потока больше, чем количество комбинаций или какой то поток уже нашел пароль - завершаем работу
-        return;
-    }
-
-    uint8_t candidate[32];  // чтобы не хранить млрды слов в памяти делаем слово, которое проверяет поток из его номера (переводим число в 26-ричную систему)
-    uint64_t idx = tid;
+__device__ int init_from_uint64(uint64_t val, int pass_len, int base, int *digits) {
     for (int i = pass_len - 1; i >= 0; i--) {
-        candidate[i] = (uint8_t)charset[idx % charset_len];
-        idx /= charset_len;
+        digits[i] = (int)(val % (uint64_t)base);
+        val /= (uint64_t)base;
     }
-    candidate[pass_len] = '\0';
+    return (val > 0) ? 1 : 0;
+}
 
-    uint32_t hash[4];
-    md5(candidate, pass_len, hash);     // вычисляем md5
-
-    if (hash[0] == t0 && hash[1] == t1 && hash[2] == t2 && hash[3] == t3) {     // проверяем совпадение
-        *found = 1;
-        for (int i = 0; i <= pass_len; i++) {
-            res[i] = (char)candidate[i];
+__device__ __forceinline__ int add_digit_arr(int *dst, const int *src, int pass_len, int base) {
+    int carry = 0;
+    for (int i = pass_len - 1; i >= 0; i--) {
+        int sum = dst[i] + src[i] + carry;
+        if (sum >= base) {
+            dst[i] = sum - base;
+            carry = 1;
         }
+        else {
+            dst[i] = sum;
+            carry = 0;
+        }
+    }
+
+    return carry;
+}
+
+__global__ void brute(int pass_len, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3, int *found, char *res, uint64_t *checked) {    // функцию запускает CPU
+                                                                                                                                    // но выполняет GPU
+
+    __shared__ unsigned long long block_sum[THREADS_PER_BLOCK];
+
+    uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;     // вычисляем tid потока через номер и размер блока и номер потока
+    uint64_t stride = (uint64_t)gridDim.x * (uint64_t)blockDim.x;
+
+    int digits[MAX_PASS_LEN + 1] = {0};
+    int step_digits[MAX_PASS_LEN + 1] = {0};
+
+    int valid = (init_from_uint64(tid, pass_len, BASE_LEN, digits) == 0);
+    init_from_uint64(stride, pass_len, BASE_LEN, step_digits);
+
+    uint64_t local_check = 0;
+
+    if (valid) {
+        uint8_t candidate[MAX_PASS_LEN + 1];  // чтобы не хранить млрды слов в памяти делаем слово, которое проверяет поток из его номера (переводим число в 26-ричную систему)
+        candidate[pass_len] = '\0';
+        const volatile int *v_found = (const volatile int*)found;
+
+        while (true) {
+            if ((local_check & 1023ULL) == 0 && *v_found) {
+                break;
+            }
+
+            for (int i = 0; i < pass_len; i++) {
+                candidate[i] = (uint8_t)digits_to_char(digits[i]);
+            }
+
+            uint32_t hash[4];
+            md5(candidate, pass_len, hash);     // вычисляем md5
+            local_check++;
+
+            if (hash[0] == t0 && hash[1] == t1 && hash[2] == t2 && hash[3] == t3) {     // проверяем совпадение
+                for (int i = 0; i <= pass_len; i++) {
+                    res[i] = (char)candidate[i];
+                }
+                atomicExch(found, 1);
+                break;
+            }
+
+            if (add_digit_arr(digits, step_digits, pass_len, BASE_LEN) != 0) {
+                break;
+            }
+        }
+    }
+
+    block_sum[threadIdx.x] = (unsigned long long)local_check;
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        unsigned long long sum = 0ULL;
+        for (int i = 0; i < blockDim.x; i++) {
+            sum += block_sum[i];
+        }
+        atomicAdd((unsigned long long*)checked, sum);
     }
 }
 
@@ -113,23 +181,21 @@ void parse_md5_hex(const char *hex, uint32_t target[4]) {       // перево�
 
 /*
 MD5 hashes:
-d95679752134a2d9eb61dbd7b91c4bcc - o        (1)
-7fa3b767c460b54a2be4d49030b349c7 - no       (2)
-ebd556e6dfc99dbed29675ce1c6c68e5 - sun      (3)
-07cc694b9b3fc636710fa08b6922c42b - time     (4)
-7d793037a0760186574b0282f2f435e7 - world    (5)
-405aaff66082ffe7231d7c1f79926c17 - nature   (6)
-5456fc54c74a297ce994998c2873b370 - picture  (7)
-5494af1f14a8c19939968c3e9e2d4f79 - question (8)
+865c0c0b4ab0e063e5caa3387c1a8741 - i        (1)
+3985a65960e0fe993de0ccab3a12b2bd - Sl       (2)
+70496ca1822660c5858b398a58f0aa2b - 8U2      (3)
+52411a4f1e1a5388dfc05c990ab6d805 - 3xL8     (4)
+894c30b9a67cb9e8e8eb7a8e4c62dc3a - Wn4R8    (5)
+d26072cf2c1266cad38db851cb3ddbb1 - V5sDf2   (6)
 */
 
 int main() {
-    const char *target_hex = "5494af1f14a8c19939968c3e9e2d4f79";    // хэш, который  подбираем
-    int pass_len = 8;
+    const char *target_hex = "d26072cf2c1266cad38db851cb3ddbb1";    // хэш, который  подбираем
+    int pass_len = 6;
 
-    uint64_t total = 1;                     // количество вариантов (26 букв в степени длины)
-    for (int i = 0; i < pass_len; i++) {
-        total *= 26;
+    if (pass_len <= 0 || pass_len > MAX_PASS_LEN) {
+        printf("Invalid pass len\n");
+        return 1;
     }
 
     uint32_t target[4];                 // формирование 4 32-битных слов
@@ -137,25 +203,39 @@ int main() {
 
     int *found;
     char *res;
-    cudaMallocManaged(&found, sizeof(int));     // объявление переменных в одну общую память и для CPU, и для GPU, чтобы по указателям
-    cudaMallocManaged(&res, 32);                // видеокарта смогла передать процессору результат брутфорса
-    *found = 0;
+    uint64_t *checked;
 
-    int threads = 256;                                      // задачем кол-во потоков в одном блоке
-    int blocks = (int)((total + threads - 1) / threads);    // вычисляем кол-во блоков, чтобы перебрать все варианты
+    cudaMallocManaged(&found, sizeof(int));     // объявление переменных в одну общую память и для CPU, и для GPU, чтобы по указателям
+    cudaMallocManaged(&res, MAX_PASS_LEN + 1);                // видеокарта смогла передать процессору результат брутфорса
+    cudaMallocManaged(&checked, sizeof(uint64_t));
+
+    *found = 0;
+    res[0] = '\0';
+    *checked = 0;
+
+    int threads = THREADS_PER_BLOCK;                                      // задаем кол-во потоков в одном блоке
+
+    uint64_t total = 1;
+    for (int i = 0; i < pass_len; i++) 
+        total *= BASE_LEN;   // 62^pass_len
+    uint64_t needed_blocks = (total + threads - 1) / threads;
+    int blocks = (int)(needed_blocks < 65536ULL ? needed_blocks : 65536ULL);
 
     clock_t start = clock();
 
     brute<<<blocks, threads>>>(             // запускаем брутфорс на видеокарте, передавая сколько блоков и потоков создать
-        pass_len, total, target[0], target[1], target[2], target[3], found, res
+        pass_len, target[0], target[1], target[2], target[3], found, res, checked
     );
-
     cudaDeviceSynchronize();            // важная строка, говорит процессору дождаться выполнения кода на видеокарте, а не сразу закончить с found = 0
 
     double time = (double)(clock() - start) / CLOCKS_PER_SEC;
-    printf("Found: %s, Time: %.4f sec, Speed: %.2f Million Hashes/s\n", *found ? res : "none", time, time > 0 ? (total / time / 1e6) : 0.0);
+    double speed = time > 0.0 ? ((double)(*checked) / time / 1e6) : 0.0;
+    double checked_mil = (double)(*checked) / 1e6;
+    printf("Found: %s, Checked: %.2f Mill, Time: %.4f sec, Speed: %.2f Million Hashes/s\n", *found ? res : "none", checked_mil, time, speed);
     
     cudaFree(found);        // освобождаем выделенную память
     cudaFree(res);
+    cudaFree(checked);
+
     return 0;
 }

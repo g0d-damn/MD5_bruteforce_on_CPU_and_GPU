@@ -4,9 +4,10 @@
 #include <time.h>
 
 #define LEFTROTATE(x, c) (((x) << (c)) | ((x) >> (32 - (c))))       // сдвигает биты x влево, отбрасывая c старших бит и перенося их в конец
+#define MAX_PASS_LEN    31
+#define BASE_LEN    62
 
-char charset[] = "abcdefghijklmnopqrstuvwxyz";
-int charset_len = 26;
+static const char charset[BASE_LEN + 1] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
 
 uint32_t md5_s[64] = {                                  // сдвиги для каждого раунда (число с, жестко вшиты в алгоритм)
     7, 12, 17, 22,  7, 12, 17, 22,  7, 12, 17, 22,  7, 12, 17, 22,
@@ -71,24 +72,14 @@ void md5(const uint8_t *msg, int len, uint32_t out[4]) {     // функция �
     out[3] = 0x10325476 + d;
 }
 
-void brute(int pass_len, uint64_t idx, uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3, int *found, char *res) {
-
-    uint8_t candidate[32];  
+static int next_digits(int *digits, int pass_len, int base) {
     for (int i = pass_len - 1; i >= 0; i--) {
-        candidate[i] = (uint8_t)charset[idx % charset_len];
-        idx /= charset_len;
-    }
-    candidate[pass_len] = '\0';
-
-    uint32_t hash[4];
-    md5(candidate, pass_len, hash);     // вычисляем md5
-
-    if (hash[0] == t0 && hash[1] == t1 && hash[2] == t2 && hash[3] == t3) {     // проверяем совпадение
-        *found = 1;
-        for (int i = 0; i <= pass_len; i++) {
-            res[i] = (char)candidate[i];
+        if (++digits[i] < base) {
+            return 0;
         }
+        digits[i] = 0;
     }
+    return 1;
 }
 
 void parse_md5_hex(const char *hex, uint32_t target[4]) {       // перевод MD5 хэша в 4 числа по 32 бита
@@ -105,41 +96,59 @@ void parse_md5_hex(const char *hex, uint32_t target[4]) {       // перево�
 
 /*
 MD5 hashes:
-d95679752134a2d9eb61dbd7b91c4bcc - o        (1)
-7fa3b767c460b54a2be4d49030b349c7 - no       (2)
-ebd556e6dfc99dbed29675ce1c6c68e5 - sun      (3)
-07cc694b9b3fc636710fa08b6922c42b - time     (4)
-7d793037a0760186574b0282f2f435e7 - world    (5)
-405aaff66082ffe7231d7c1f79926c17 - nature   (6)
-5456fc54c74a297ce994998c2873b370 - picture  (7)
-5494af1f14a8c19939968c3e9e2d4f79 - question (8)
+865c0c0b4ab0e063e5caa3387c1a8741 - i        (1)
+3985a65960e0fe993de0ccab3a12b2bd - Sl       (2)
+70496ca1822660c5858b398a58f0aa2b - 8U2      (3)
+52411a4f1e1a5388dfc05c990ab6d805 - 3xL8     (4)
+894c30b9a67cb9e8e8eb7a8e4c62dc3a - Wn4R8    (5)
 */
 
 int main() {
-    const char *target_hex = "5456fc54c74a297ce994998c2873b370";    // хэш, который  подбираем
-    int pass_len = 7;
+    const char *target_hex = "894c30b9a67cb9e8e8eb7a8e4c62dc3a";    // хэш, который  подбираем
+    int pass_len = 5;
 
-    uint64_t total = 1;                     // количество вариантов (26 букв в степени длины)
-    for (int i = 0; i < pass_len; i++) {
-        total *= 26;
+    if (pass_len <= 0 || pass_len > MAX_PASS_LEN) {
+        printf("Invalid pass len\n");
+        return 1;
     }
 
     uint32_t target[4];                 // формирование 4 32-битных слов
     parse_md5_hex(target_hex, target);
 
+    int digits[MAX_PASS_LEN + 1] = {0};
+    char candidate[MAX_PASS_LEN + 1];
+    candidate[pass_len] = '\0';
+
     int found = 0;
-    char res[32] = {0};
+    char res[MAX_PASS_LEN + 1] = {0};
+    uint64_t checked = 0;
 
     clock_t start = clock();
 
-    for (uint64_t idx = 0; idx < total; idx++) {
-        brute(pass_len, idx, target[0], target[1], target[2], target[3], &found, res);
-        if (found)
+    while (1) {
+        for (int i = 0; i < pass_len; i++) {
+            candidate[i] = charset[digits[i]];
+        }
+
+        uint32_t hash[4];
+        md5((const uint8_t *)candidate, pass_len, hash);
+        checked++;
+
+        if (hash[0] == target[0] && hash[1] == target[1] && hash[2] == target[2] && hash[3] == target[3]) {
+            found = 1;
+            memcpy(res, candidate, (size_t)pass_len + 1);
             break;
+        }
+
+        if (next_digits(digits, pass_len, BASE_LEN) != 0) {
+            break;
+        }
     }
 
     double time = (double)(clock() - start) / CLOCKS_PER_SEC;
-    printf("Found: %s, Time: %.4f sec, Speed: %.2f Million Hashes/s\n", found ? res : "none", time, time > 0 ? (total / time / 1e6) : 0.0);
+    double checked_mil = (double)checked / 1e6;
+    double speed = time > 0.0 ? (checked_mil / time) : 0.0;
+    printf("Found: %s, Checked: %.2f Mill, Time: %.4f sec, Speed: %.2f Million Hashes/s\n", found ? res : "none", checked_mil, time, speed);
     
     return 0;
 }
