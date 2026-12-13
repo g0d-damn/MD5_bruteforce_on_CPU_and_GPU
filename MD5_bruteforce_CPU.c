@@ -72,7 +72,7 @@ void md5(const uint8_t *msg, int len, uint32_t out[4]) {     // функция �
     out[3] = 0x10325476 + d;
 }
 
-static int next_digits(int *digits, int pass_len, int base) {
+static int next_digits(int *digits, int pass_len, int base) {       // прибавляем число в 62-ричной системе
     for (int i = pass_len - 1; i >= 0; i--) {
         if (++digits[i] < base) {
             return 0;
@@ -125,8 +125,8 @@ int main() {
 
     clock_t start = clock();
 
-    while (1) {
-        for (int i = 0; i < pass_len; i++) {
+    while (1) {                                 // перебор
+        for (int i = 0; i < pass_len; i++) {        // собираем кандидата
             candidate[i] = charset[digits[i]];
         }
 
@@ -140,7 +140,7 @@ int main() {
             break;
         }
 
-        if (next_digits(digits, pass_len, BASE_LEN) != 0) {
+        if (next_digits(digits, pass_len, BASE_LEN) != 0) {     // увеличиваем младший разряд
             break;
         }
     }

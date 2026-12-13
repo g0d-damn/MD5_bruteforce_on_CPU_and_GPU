@@ -30,7 +30,7 @@ __constant__ uint32_t md5_k[64] = {                                             
     0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1, 0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391
 };
 
-__device__ __forceinline__ char digits_to_char(int d) {
+__device__ __forceinline__ char digits_to_char(int d) {     // перевод индекса 0..61 в ASCII символ
     if (d < 26) return (char)('a' + d);
     d -= 26;
     if (d < 26) return (char)('A' + d);
@@ -82,7 +82,7 @@ __device__ void md5(const uint8_t *msg, int len, uint32_t out[4]) {     // фу�
     out[3] = 0x10325476 + d;
 }
 
-__device__ int init_from_uint64(uint64_t val, int pass_len, int base, int *digits) {
+__device__ int init_from_uint64(uint64_t val, int pass_len, int base, int *digits) {    // перевод val в СС с основанием base
     for (int i = pass_len - 1; i >= 0; i--) {
         digits[i] = (int)(val % (uint64_t)base);
         val /= (uint64_t)base;
@@ -90,7 +90,7 @@ __device__ int init_from_uint64(uint64_t val, int pass_len, int base, int *digit
     return (val > 0) ? 1 : 0;
 }
 
-__device__ __forceinline__ int add_digit_arr(int *dst, const int *src, int pass_len, int base) {
+__device__ __forceinline__ int add_digit_arr(int *dst, const int *src, int pass_len, int base) {    // сложение двух 62-ричных чисел, выполняется на видеокарте и вставляется прямо в код
     int carry = 0;
     for (int i = pass_len - 1; i >= 0; i--) {
         int sum = dst[i] + src[i] + carry;
@@ -113,27 +113,27 @@ __global__ void brute(int pass_len, uint32_t t0, uint32_t t1, uint32_t t2, uint3
     __shared__ unsigned long long block_sum[THREADS_PER_BLOCK];
 
     uint64_t tid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;     // вычисляем tid потока через номер и размер блока и номер потока
-    uint64_t stride = (uint64_t)gridDim.x * (uint64_t)blockDim.x;
+    uint64_t stride = (uint64_t)gridDim.x * (uint64_t)blockDim.x;       // общее число потоков в сетке, шаг сетки
 
     int digits[MAX_PASS_LEN + 1] = {0};
     int step_digits[MAX_PASS_LEN + 1] = {0};
 
-    int valid = (init_from_uint64(tid, pass_len, BASE_LEN, digits) == 0);
-    init_from_uint64(stride, pass_len, BASE_LEN, step_digits);
+    int valid = (init_from_uint64(tid, pass_len, BASE_LEN, digits) == 0);       // записываем число в 62-ричной системе по номеру потока и проверяем, что его номер не больше 62^L
+    init_from_uint64(stride, pass_len, BASE_LEN, step_digits);                  // вычисляем длину прыжка
 
     uint64_t local_check = 0;
 
-    if (valid) {
-        uint8_t candidate[MAX_PASS_LEN + 1];  // чтобы не хранить млрды слов в памяти делаем слово, которое проверяет поток из его номера (переводим число в 26-ричную систему)
+    if (valid) {        // если поток валидный
+        uint8_t candidate[MAX_PASS_LEN + 1];  // чтобы не хранить млрды слов в памяти делаем слово, которое проверяет поток из его номера (переводим число в 62-ричную систему)
         candidate[pass_len] = '\0';
-        const volatile int *v_found = (const volatile int*)found;
+        const volatile int *v_found = (const volatile int*)found;       // volatile говорит чтобы компилятор не кэшировал значение, а каждый раз читал из памяти, так как его может поменять другой поток
 
-        while (true) {
-            if ((local_check & 1023ULL) == 0 && *v_found) {
+        while (true) {      // сам перебор
+            if ((local_check & 1023ULL) == 0 && *v_found) {     // проверяем found на каждом шаге, кратном 1024
                 break;
             }
 
-            for (int i = 0; i < pass_len; i++) {
+            for (int i = 0; i < pass_len; i++) {                        // переводим индекс 0..61 в символ
                 candidate[i] = (uint8_t)digits_to_char(digits[i]);
             }
 
@@ -145,20 +145,20 @@ __global__ void brute(int pass_len, uint32_t t0, uint32_t t1, uint32_t t2, uint3
                 for (int i = 0; i <= pass_len; i++) {
                     res[i] = (char)candidate[i];
                 }
-                atomicExch(found, 1);
+                atomicExch(found, 1);               // атомарно записываем флаг
                 break;
             }
 
-            if (add_digit_arr(digits, step_digits, pass_len, BASE_LEN) != 0) {
+            if (add_digit_arr(digits, step_digits, pass_len, BASE_LEN) != 0) {      // если не нашли, то прибавляем к текущ digits step_digits
                 break;
             }
         }
     }
 
-    block_sum[threadIdx.x] = (unsigned long long)local_check;
-    __syncthreads();
+    block_sum[threadIdx.x] = (unsigned long long)local_check;       // каждый поток пишет в свою ячейку
+    __syncthreads();                                                // и затем встречаются около барьера, все 256 потоков останавливаются и ждут пока последний не допишет
 
-    if (threadIdx.x == 0) {
+    if (threadIdx.x == 0) {             // только нулевой поток складывает все 256 значений в счетчик и делает atomicAdd в глоб переменную
         unsigned long long sum = 0ULL;
         for (int i = 0; i < blockDim.x; i++) {
             sum += block_sum[i];
@@ -205,7 +205,7 @@ int main() {
     char *res;
     uint64_t *checked;
 
-    cudaMallocManaged(&found, sizeof(int));     // объявление переменных в одну общую память и для CPU, и для GPU, чтобы по указателям
+    cudaMallocManaged(&found, sizeof(int));                 // объявление переменных в одну общую память и для CPU, и для GPU, чтобы по указателям
     cudaMallocManaged(&res, MAX_PASS_LEN + 1);                // видеокарта смогла передать процессору результат брутфорса
     cudaMallocManaged(&checked, sizeof(uint64_t));
 
@@ -213,9 +213,9 @@ int main() {
     res[0] = '\0';
     *checked = 0;
 
-    int threads = THREADS_PER_BLOCK;                                      // задаем кол-во потоков в одном блоке
+    int threads = THREADS_PER_BLOCK;                        // кол-во потоков в одном блоке
 
-    uint64_t total = 1;
+    uint64_t total = 1;                                     // считаем сколько блоков нужно выделить, но не больше 65536
     for (int i = 0; i < pass_len; i++) 
         total *= BASE_LEN;   // 62^pass_len
     uint64_t needed_blocks = (total + threads - 1) / threads;
