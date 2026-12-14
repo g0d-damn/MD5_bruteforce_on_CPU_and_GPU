@@ -7,10 +7,10 @@
 #define LEFTROTATE(x, c) (((x) << (c)) | ((x) >> (32 - (c))))       // сдвигает биты x влево, отбрасывая c старших бит и перенося их в конец
 #define MAX_PASS_LEN    31
 #define BASE_LEN    62
-#define THREADS_PER_BLOCK   256
+#define THREADS_PER_BLOCK   512
 
-__constant__ char charset[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";     // размещаем charset и len в спец конст памяти GPU, доступна только для чтения
-__constant__ int charset_len = 62;                              // и позволяет читать 32 потокам сразу за один такт
+char charset[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+int charset_len = 62;
 
 __constant__ uint32_t md5_s[64] = {                                  // сдвиги для каждого раунда (число с, жестко вшиты в алгоритм)
     7, 12, 17, 22,  7, 12, 17, 22,  7, 12, 17, 22,  7, 12, 17, 22,
@@ -119,7 +119,7 @@ __global__ void brute(int pass_len, uint32_t t0, uint32_t t1, uint32_t t2, uint3
     int step_digits[MAX_PASS_LEN + 1] = {0};
 
     int valid = (init_from_uint64(tid, pass_len, BASE_LEN, digits) == 0);       // записываем число в 62-ричной системе по номеру потока и проверяем, что его номер не больше 62^L
-    init_from_uint64(stride, pass_len, BASE_LEN, step_digits);                  // вычисляем длину прыжка
+    int can_step = (init_from_uint64(stride, pass_len, BASE_LEN, step_digits) == 0);    // смотрим, не осталось ли у нас лишнего числа, которое не влезло в pass_len символов digits
 
     uint64_t local_check = 0;
 
@@ -149,16 +149,16 @@ __global__ void brute(int pass_len, uint32_t t0, uint32_t t1, uint32_t t2, uint3
                 break;
             }
 
-            if (add_digit_arr(digits, step_digits, pass_len, BASE_LEN) != 0) {      // если не нашли, то прибавляем к текущ digits step_digits
+            if (!can_step || add_digit_arr(digits, step_digits, pass_len, BASE_LEN) != 0) {      // если не нашли или шагать не надо, то выходим из цикла и завершаем поток
                 break;
             }
         }
     }
 
     block_sum[threadIdx.x] = (unsigned long long)local_check;       // каждый поток пишет в свою ячейку
-    __syncthreads();                                                // и затем встречаются около барьера, все 256 потоков останавливаются и ждут пока последний не допишет
+    __syncthreads();                                                // и затем встречаются около барьера, все 512 потоков останавливаются и ждут пока последний не допишет
 
-    if (threadIdx.x == 0) {             // только нулевой поток складывает все 256 значений в счетчик и делает atomicAdd в глоб переменную
+    if (threadIdx.x == 0) {             // только нулевой поток складывает все 512 значений в счетчик и делает atomicAdd в глоб переменную
         unsigned long long sum = 0ULL;
         for (int i = 0; i < blockDim.x; i++) {
             sum += block_sum[i];
@@ -187,10 +187,11 @@ MD5 hashes:
 52411a4f1e1a5388dfc05c990ab6d805 - 3xL8     (4)
 894c30b9a67cb9e8e8eb7a8e4c62dc3a - Wn4R8    (5)
 d26072cf2c1266cad38db851cb3ddbb1 - V5sDf2   (6)
+2827267519f68d591372bc56f608ddcb - xK9p2Lm  (7)
 */
 
 int main() {
-    const char *target_hex = "d26072cf2c1266cad38db851cb3ddbb1";    // хэш, который  подбираем
+    const char *target_hex = "00000000000000000000000000000000";    // хэш, который  подбираем
     int pass_len = 6;
 
     if (pass_len <= 0 || pass_len > MAX_PASS_LEN) {

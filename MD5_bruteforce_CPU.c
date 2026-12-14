@@ -104,7 +104,7 @@ MD5 hashes:
 */
 
 int main() {
-    const char *target_hex = "894c30b9a67cb9e8e8eb7a8e4c62dc3a";    // хэш, который  подбираем
+    const char *target_hex = "00000000000000000000000000000000";    // хэш, который  подбираем
     int pass_len = 5;
 
     if (pass_len <= 0 || pass_len > MAX_PASS_LEN) {
